@@ -1,0 +1,57 @@
+name: Build Pulsar VCO
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+env:
+  # Change to try another SDK release (1.5.1 needs no picotool download)
+  PICO_SDK_REF: 1.5.1
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout project
+        uses: actions/checkout@v4
+
+      - name: Install toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake build-essential gcc-arm-none-eabi \
+            libnewlib-arm-none-eabi libstdc++-arm-none-eabi-newlib python3 python3-numpy
+
+      - name: Clone pico-sdk
+        run: |
+          git clone --depth 1 --branch "$PICO_SDK_REF" https://github.com/raspberrypi/pico-sdk.git "$HOME/pico-sdk"
+          git -C "$HOME/pico-sdk" submodule update --init --depth 1 lib/tinyusb
+          echo "PICO_SDK_PATH=$HOME/pico-sdk" >> "$GITHUB_ENV"
+
+      - name: Clone Workshop_Computer (ComputerCard.h)
+        run: |
+          git clone --depth 1 https://github.com/TomWhitwell/Workshop_Computer.git "$HOME/Workshop_Computer"
+          HDR=$(find "$HOME/Workshop_Computer" -name ComputerCard.h | head -n 1)
+          if [ -z "$HDR" ]; then echo "ComputerCard.h not found"; exit 1; fi
+          echo "Using $HDR"
+          echo "COMPUTERCARD_DIR=$(dirname "$HDR")" >> "$GITHUB_ENV"
+
+      - name: Configure
+        run: |
+          cmake -S . -B build \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DPICO_BOARD=pico \
+            -DCOMPUTERCARD_DIR="$COMPUTERCARD_DIR"
+
+      - name: Build
+        run: cmake --build build --parallel
+
+      - name: Flash / RAM usage
+        run: arm-none-eabi-size build/pulsar_vco.elf
+
+      - name: Upload UF2
+        uses: actions/upload-artifact@v4
+        with:
+          name: pulsar_vco-uf2
+          path: build/pulsar_vco.uf2
+          if-no-files-found: error
