@@ -32,12 +32,17 @@
 //  N pulsarets are masked, at RANDOM positions. Audio Out 1 plays the
 //  un-masked pulsarets, Audio Out 2 plays the masked ones (inverse mask).
 //
+//  Audio In 1  : 0..+5 V offset added to the WAVE position (0 V = no offset)
+//  Audio In 2  : 0..+5 V offset added to the MASK count   (0 V = no offset)
+//                Negative voltages and an unpatched jack give no offset
+//                (small dead zone), so nothing changes until you patch a signal.
+//  Pulse In 1  : each pulse steps to the NEXT wavetable (0..N, then wraps to 0)
 //  Audio Out 1 : pulsar VCO
 //  Audio Out 2 : pulsar VCO with inverse mask
 //  LED 0 / 1   : output level of Audio Out 1 / 2
 //  LED 2 / 3   : pulsaret fired on Out 1 / Out 2
 //  LED 4       : a knob is "locked" waiting for pickup
-//  LED 5       : Z in middle position (mask / window page)
+//  LED 5       : lit for 0.8 s after every pulse received at Pulse In 1
 //
 //  Knob pickup: after a switch change, a knob only takes over its (new)
 //  parameter once it reaches the stored value, so the sound never jumps.
@@ -89,6 +94,15 @@ namespace
 	constexpr int32_t  TABLE_HYST     = 500;      // table-step hysteresis (of 4096 per cell)
 	constexpr int32_t  FINE_DEADZONE  = 24;       // knob counts around centre = exact C
 
+	// Audio In 1 / 2 used as 0..5 V offsets. +-2048 counts ~ +-6 V -> 5 V ~ 1707 counts.
+	constexpr int32_t  AIN_5V_COUNTS  = 1707;
+	constexpr int32_t  AIN_DEADZONE   = 30;       // ~90 mV: unpatched / noisy jack = no offset
+	// counts above the dead zone -> 0..4095 (Q10 multiplier)
+	constexpr int32_t  AIN_SCALE_Q10  = (4095 * 1024 + (AIN_5V_COUNTS - AIN_DEADZONE) / 2)
+	                                    / (AIN_5V_COUNTS - AIN_DEADZONE);
+
+	constexpr int32_t  PULSE_LED_SAMPLES = 38400; // 0.8 s at 48 kHz
+
 	// parameter slots (raw 0..4095 knob values)
 	enum { P_OCT = 0, P_FINE, P_WAVE, P_TABLE, P_FORM, P_MASK, P_WIN, P_RANGE, P_COUNT };
 
@@ -134,7 +148,11 @@ class PulsarVCO : public ComputerCard
 	int     swCount = 0;
 	bool    inited = false;
 	int32_t octIdx = 2;
-	int32_t tableIdx = 0;
+	int32_t tableIdx = 0;    // table that will be used by the next pulsaret
+	int32_t knobCell = 0;    // table cell last selected by the Z-down X knob
+	bool    prevPulse = false;
+	int32_t ledPulse = 0;    // samples left on the pulse LED
+	int32_t sOffWave = 0, sOffMask = 0;   // smoothed audio-in offsets (0..4095 <<8)
 
 	// smoothed knobs (<<8)
 	int32_t sFine = 0, sForm = 0;
@@ -360,7 +378,7 @@ void __attribute__((section(".time_critical.pulsar_process"))) PulsarVCO::Proces
 		sForm = ((int32_t)val[P_FORM]) << 8;
 		octIdx = ((int32_t)val[P_OCT] * 96) >> 16;
 		if (octIdx > 5) octIdx = 5;
-		tableIdx = curTable = (((int32_t)val[P_TABLE] * NUM_TABLES) >> 12);
+		tableIdx = curTable = knobCell = (((int32_t)val[P_TABLE] * NUM_TABLES) >> 12);
 	}
 
 	// ---- page selection (debounced) -------------------------------------
@@ -391,17 +409,43 @@ void __attribute__((section(".time_critical.pulsar_process"))) PulsarVCO::Proces
 		}
 	}
 
-	// ---- table select (stepped, with hysteresis): applied at next grain ---
+	// ---- table select: knob (stepped, with hysteresis) and pulse-in step ----
+	// A change of the knob cell selects that table; each pulse then advances
+	// from wherever we are. Either way it is applied at the next grain start.
 	{
 		const int32_t kt   = (int32_t)val[P_TABLE] * NUM_TABLES;
 		const int32_t cand = kt >> 12;                   // 0 .. NUM_TABLES-1
-		if (cand != tableIdx)
+		if (cand != knobCell)
 		{
 			const int32_t fr = kt & 4095;                // position inside the new cell
-			const bool far = (cand > tableIdx + 1) || (cand < tableIdx - 1);
-			if (far || (cand > tableIdx ? fr >= TABLE_HYST : fr <= 4095 - TABLE_HYST))
+			const bool far = (cand > knobCell + 1) || (cand < knobCell - 1);
+			if (far || (cand > knobCell ? fr >= TABLE_HYST : fr <= 4095 - TABLE_HYST))
+			{
+				knobCell = cand;
 				tableIdx = cand;
+			}
 		}
+
+		const bool pulse = PulseIn1();
+		if (pulse && !prevPulse)                         // rising edge
+		{
+			tableIdx = (tableIdx + 1 >= NUM_TABLES) ? 0 : tableIdx + 1;
+			ledPulse = PULSE_LED_SAMPLES;
+		}
+		prevPulse = pulse;
+		if (ledPulse > 0) ledPulse--;
+	}
+
+	// ---- Audio In 1 / 2: 0..5 V offsets (unpatched or negative = 0) ---------
+	{
+		int32_t a1 = (int32_t)AudioIn1() - AIN_DEADZONE;
+		int32_t a2 = (int32_t)AudioIn2() - AIN_DEADZONE;
+		a1 = a1 > 0 ? (a1 * AIN_SCALE_Q10) >> 10 : 0;
+		a2 = a2 > 0 ? (a2 * AIN_SCALE_Q10) >> 10 : 0;
+		if (a1 > 4095) a1 = 4095;
+		if (a2 > 4095) a2 = 4095;
+		sOffWave += ((a1 << 8) - sOffWave) >> 3;         // light smoothing against noise
+		sOffMask += ((a2 << 8) - sOffMask) >> 3;
 	}
 
 	// ---- fine tune (Q12 octaves) -----------------------------------------
@@ -430,7 +474,8 @@ void __attribute__((section(".time_critical.pulsar_process"))) PulsarVCO::Proces
 
 	// ---- wave position: built-in morph and 64-frame scan -----------------
 	{
-		const int32_t k = val[P_WAVE];
+		int32_t k = (int32_t)val[P_WAVE] + (sOffWave >> 8);   // knob + Audio In 1
+		if (k > 4095) k = 4095;
 
 		int32_t m = k * 2 + (k >> 9);                    // reaches 8192 just below max
 		if (m > 8192) m = 8192;
@@ -447,7 +492,9 @@ void __attribute__((section(".time_critical.pulsar_process"))) PulsarVCO::Proces
 	// ---- window / mask parameters ----------------------------------------
 	const uint32_t win   = (uint32_t)val[P_WIN] >> 10;                       // 0..3
 	const uint32_t maskN = ((uint32_t)val[P_RANGE] * 100u) >> 12;            // 0..99
-	const uint32_t maskM = ((uint32_t)val[P_MASK] * (maskN + 1u)) >> 12;     // 0..N
+	int32_t maskK = (int32_t)val[P_MASK] + (sOffMask >> 8);                  // knob + Audio In 2
+	if (maskK > 4095) maskK = 4095;
+	const uint32_t maskM = ((uint32_t)maskK * (maskN + 1u)) >> 12;           // 0..N
 
 	// ---- oscillator ------------------------------------------------------
 	const int32_t s  = Render(incF, incP, win, maskN, maskM);
@@ -473,7 +520,7 @@ void __attribute__((section(".time_critical.pulsar_process"))) PulsarVCO::Proces
 		LedBrightness(2, (uint16_t)flash[0]);
 		LedBrightness(3, (uint16_t)flash[1]);
 		LedBrightness(4, anyLocked ? 4095 : 0);
-		LedBrightness(5, page == 2 ? 4095 : 0);
+		LedBrightness(5, ledPulse > 0 ? 4095 : 0);
 	}
 }
 

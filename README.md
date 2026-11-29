@@ -37,7 +37,8 @@ Drop `.wav` files into `wavetables/`, commit, push. The build converts them and 
  │ level  level     │  Z up    : OCTAVE C0..C5       on out1/out2│
  │                  │  Z down  : FINE TUNE (12 st)               │
  │                  │  Z mid   : MASK COUNT (0..N)  [LED4] [LED5]│
- │                  └──────────┘                   locked  Z-mid │
+ │                  └──────────┘                   locked  pulse │
+ │                                                  in 1 (0.8 s) │
  │                                                               │
  │   X                                   Y                       │
  │   Z up   : WAVE position in table     Z up/down : FORMANT     │
@@ -46,8 +47,11 @@ Drop `.wav` files into `wavetables/`, commit, push. The build converts them and 
  │            rect|attack|decay|gauss                      0..99 │
  │                                                               │
  │   CV1 = 1V/Oct fundamental     CV2 = bidirectional formant    │
+ │   Audio In 1 = 0-5V wave position offset                      │
+ │   Audio In 2 = 0-5V mask count offset                         │
+ │   Pulse In 1 = next wavetable (wraps)                         │
  │   Audio Out 1 = pulsar         Audio Out 2 = inverse mask     │
- │   Audio In, CV Out, Pulse In/Out: unused                      │
+ │   CV Out, Pulse In 2, Pulse Out: unused                       │
  └───────────────────────────────────────────────────────────────┘
 ```
 
@@ -58,6 +62,9 @@ Drop `.wav` files into `wavetables/`, commit, push. The build converts them and 
 | Y | Formant 5 Hz – 22 kHz (independent of pitch) | same as Z up | Group size N, 0 – 99 |
 | CV1 | +1 V/Oct to fundamental | | |
 | CV2 | ± offset to formant (1 V/Oct, bidirectional) | | |
+| Audio In 1 | 0…5 V → adds 0…full range to the **wave position** | (same, always active) | (same) |
+| Audio In 2 | 0…5 V → adds 0…full range to the **mask count** | (same) | (same) |
+| Pulse In 1 | each pulse → **next wavetable**; after the last, back to the first | (same) | (same) |
 
 Pitch = octave + fine tune + CV1. All parameters stay active when their page is not selected.
 
@@ -65,6 +72,13 @@ Pitch = octave + fine tune + CV1. All parameters stay active when their page is 
 
 - **Scan + select:** pick a table with Z down / X, flip Z up and scan frames with X. The frame blend is interpolated,
   so sweeping X (or turning it slowly) morphs smoothly through the table.
+- **Audio In 1 / 2 as 0–5 V offsets:** the input value is *added* to the knob setting and clamped, so 5 V reaches the end of the
+  range whatever the knob says. Negative voltages and an **unpatched jack give no offset** (a ~90 mV dead zone, plus light smoothing),
+  so the card behaves exactly as before until you patch something. Wave position: scan the table with an envelope or LFO.
+  Mask count: a 0–5 V signal sweeps from "nothing masked" to "everything on Out 2".
+- **Pulse In 1 → next wavetable:** steps 0 → 1 → … → N → 0 (table 0 = built-in morph is part of the loop). The knob (Z down, X) still
+  works: moving it jumps to that table, and the next pulse continues from there. LED 5 lights for 0.8 s on every pulse
+  (a new pulse restarts the 0.8 s). With no WAVs loaded the pulse only flashes the LED.
 - **Table changes** are applied at the start of the next pulsaret, so switching never clicks mid-grain.
   The table knob has hysteresis between cells to avoid flicker.
 - **Random mask:** pulsarets are counted in groups of N. In each group exactly M are masked, at random positions.
@@ -80,6 +94,10 @@ Pitch = octave + fine tune + CV1. All parameters stay active when their page is 
 
 - Wavetable frames are read cyclically with linear interpolation (4 reads/sample). They are **not band-limited**:
   a bright table played with a high formant rate (short pulsaret) will alias.
+- Audio In 2 is used for the mask offset (Audio In 1 is already the wave-position offset). "LED 6" is taken as the sixth LED (index 5);
+  the old Z-middle indicator on that LED was removed.
+- Audio In scaling assumes ±2048 counts ≈ ±6 V, so 5 V ≈ 1707 counts. "Off when nothing is patched" is done with the dead zone
+  rather than jack-detection, so a signal that stays below ~90 mV also counts as "off".
 - Fine tune is ±6 semitones around the octave's C (`-DFINE_TUNE_BIPOLAR=0` for 0…+12 semitones).
 - CV scaling assumes ±2048 counts ≈ ±6 V. CV2 is 1 V/Oct (`-DCV2_Q12_PER_COUNT=…` to change). Unpatched CV inputs are
   not normalisation-detected; they simply add ≈ 0 V.
